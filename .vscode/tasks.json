@@ -1,0 +1,19 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "$(github) Repo",
+      "type": "shell",
+      "command": "xdg-open 'https://github.com/patrickiel/task-buttons'",
+      "problemMatcher": [],
+      "icon": { "id": "github", "color": "terminal.ansiWhite" }
+    },
+    {
+      "label": "$(play-circle) Actions",
+      "type": "shell",
+      "command": "xdg-open 'https://github.com/patrickiel/task-buttons/actions'",
+      "problemMatcher": [],
+      "icon": { "id": "play-circle", "color": "terminal.ansiWhite" }
+    }
+  ]
+}
