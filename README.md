@@ -1,6 +1,6 @@
 # Task Buttons
 
-The tasks in a folder's `.vscode/tasks.json` as buttons in den's title bar, as [actboy168's Tasks extension](https://github.com/actboy168/vscode-tasks) puts them in VS Code's status bar. A click runs the task in a new terminal tab; editing `tasks.json` updates the buttons within two seconds.
+The tasks in a folder's `.vscode/tasks.json` as buttons in den's title bar, as [actboy168's Tasks extension](https://github.com/actboy168/vscode-tasks) puts them in VS Code's status bar. A click runs the task in a terminal tab, in place of the one its last run left (which closes, stopping anything still running there), so each task keeps one tab; editing `tasks.json` updates the buttons within two seconds.
 
 It reads the same settings, under each task's `options.statusbar`:
 
@@ -35,7 +35,7 @@ Also understood: comments and trailing commas, `args` (quoted when they have spa
 ## What it shows
 
 - `Host::set_buttons(root, &buttons)` for each folder den opens (`events::WORKSPACE_OPENED`), and again whenever `tasks.json` changes. den matches `root` against its windows exactly as it sent it.
-- `events::BUTTON_CLICKED` (`{ "root", "id" }`) coming back, and `Host::run_in_terminal(root, command, cwd)`.
+- `events::BUTTON_CLICKED` (`{ "root", "id" }`) coming back, and `Host::run_in_task_terminal(root, key, command, cwd)`, keyed by the task, so running it again replaces its tab.
 - A `choice` setting read from `Context::settings` and kept up to date from `events::SETTINGS_CHANGED`.
 - A worker thread that owns all the state and takes the events over a channel, with `recv_timeout` doubling as the poll for changes; `deactivate` drops the channel and joins it.
 - Tests for the parsing and command lines: `cargo test -p task-buttons`.

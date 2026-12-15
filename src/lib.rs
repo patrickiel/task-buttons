@@ -1,6 +1,6 @@
 //! The tasks of `.vscode/tasks.json` as buttons in den's title bar, as
 //! actboy168's Tasks extension shows them in VS Code's status bar. A click runs
-//! the task in a new terminal tab.
+//! the task in a terminal tab, the one its last run had (which den replaces).
 //!
 //! It reads the same settings, under each task's `options.statusbar`:
 //! `hide`, `label` (with `$(icon)` names), `color`, `detail` (the tooltip) and
@@ -10,7 +10,7 @@
 //! a `pickString` input as a choice, a `promptString` one as a text box.
 //!
 //! What it shows of the SDK: `Host::set_buttons` for each folder den opens,
-//! `events::BUTTON_CLICKED` back, and `Host::run_in_terminal`; two commands
+//! `events::BUTTON_CLICKED` back, and `Host::run_in_task_terminal`; two commands
 //! in den's menu (Reload Tasks, and Open tasks.json with `Host::open_file`); a `choice`
 //! setting (the package manager for npm tasks) read from `Context::settings`
 //! and `events::SETTINGS_CHANGED`; a worker thread that owns the state, takes
@@ -643,11 +643,13 @@ fn run(host: Host, mut package_manager: String, jobs: Receiver<Job>) {
     }
 }
 
-/// Run each of `runs` in a terminal of its own.
+/// Run each of `runs` in a terminal of its own: the one it ran in last time,
+/// which den replaces, so a task keeps one tab rather than one per click.
 fn start(host: &Host, root: &str, task: &str, runs: Runs) {
-    for (command, cwd) in runs {
+    for (ix, (command, cwd)) in runs.into_iter().enumerate() {
         host.log(format!("run {command} in {}", cwd.display()));
-        if let Err(err) = host.run_in_terminal(root, &command, Some(&cwd.to_string_lossy())) {
+        let key = format!("{task}#{ix}");
+        if let Err(err) = host.run_in_task_terminal(root, &key, &command, Some(&cwd.to_string_lossy())) {
             host.toast(format!("Cannot run {task}: {err}"));
         }
     }
