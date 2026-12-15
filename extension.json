@@ -1,7 +1,7 @@
 {
   "id": "task-buttons",
   "name": "Task Buttons",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "repository": "patrickiel/task-buttons",
   "api": 1,
   "icon": "icon.svg",
