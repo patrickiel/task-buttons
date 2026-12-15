@@ -6,13 +6,16 @@
 //! `hide`, `label` (with `$(icon)` names), `color`, `detail` (the tooltip) and
 //! `filePattern` (shown only while the active file's path matches).
 //!
+//! `${input:…}` variables ask as VS Code does, in one den dialog per click:
+//! a `pickString` input as a choice, a `promptString` one as a text box.
+//!
 //! What it shows of the SDK: `Host::set_buttons` for each folder den opens,
 //! `events::BUTTON_CLICKED` back, and `Host::run_in_terminal`; two commands
 //! in den's menu (Reload Tasks, and Open tasks.json with `Host::open_file`); a `choice`
 //! setting (the package manager for npm tasks) read from `Context::settings`
 //! and `events::SETTINGS_CHANGED`; a worker thread that owns the state, takes
 //! the events over a channel and notices edits to `tasks.json` by polling
-//! between them.
+//! between them; `Host::prompt` and `events::PROMPT_ANSWERED` for the inputs.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,9 +23,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
+use den_extension::view::{Field, Prompt, SelectOption};
 use den_extension::{Button, Context, Extension, Host, events, register};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// How often `tasks.json` is looked at for changes.
 const POLL: Duration = Duration::from_secs(2);
@@ -42,7 +46,57 @@ struct TasksFile {
     windows: Option<Platform>,
     linux: Option<Platform>,
     osx: Option<Platform>,
+    inputs: Vec<Input>,
 }
+
+/// One of `inputs`: what `${input:id}` asks for.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct Input {
+    id: String,
+    /// `pickString` or `promptString`; den can't run a `command` input.
+    #[serde(rename = "type")]
+    kind: String,
+    description: Option<String>,
+    default: Option<String>,
+    /// `pickString`'s options.
+    options: Vec<PickOption>,
+}
+
+/// A `pickString` option: a string, or `{ "label", "value" }`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum PickOption {
+    Plain(String),
+    Labelled { label: Option<String>, value: String },
+}
+
+impl PickOption {
+    fn select(&self) -> SelectOption {
+        match self {
+            PickOption::Plain(value) => SelectOption { value: value.clone(), label: value.clone() },
+            PickOption::Labelled { label, value } => SelectOption { value: value.clone(), label: label.clone().unwrap_or_else(|| value.clone()) },
+        }
+    }
+}
+
+impl Input {
+    /// Its field in the dialog, keyed by its id.
+    fn field(&self) -> Field {
+        let label = self.description.clone().unwrap_or_else(|| self.id.clone());
+        let default = self.default.clone().unwrap_or_default();
+        if self.kind == "pickString" {
+            let options: Vec<SelectOption> = self.options.iter().map(PickOption::select).collect();
+            let value = if options.iter().any(|o| o.value == default) { default } else { options.first().map(|o| o.value.clone()).unwrap_or_default() };
+            Field::choice(&self.id, label, value, options)
+        } else {
+            Field::text(&self.id, label, default)
+        }
+    }
+}
+
+/// Command lines and the folders they run in.
+type Runs = Vec<(String, PathBuf)>;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -203,7 +257,7 @@ impl Tasks {
 
     /// What clicking `label` runs: each a command line and its folder, side
     /// by side in terminals of their own.
-    fn runs(&self, label: &str) -> Result<Vec<(String, PathBuf)>, String> {
+    fn runs(&self, label: &str) -> Result<Runs, String> {
         let task = self.find(label).ok_or_else(|| format!("no task \"{label}\""))?;
         let mut runs = Vec::new();
         self.collect(task, 0, &mut runs)?;
@@ -213,7 +267,7 @@ impl Tasks {
         Ok(runs)
     }
 
-    fn collect(&self, task: &Task, depth: usize, runs: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
+    fn collect(&self, task: &Task, depth: usize, runs: &mut Runs) -> Result<(), String> {
         if depth > MAX_DEPTH {
             return Err("dependsOn goes too deep (a cycle?)".into());
         }
@@ -264,8 +318,27 @@ impl Tasks {
         options
     }
 
+    /// The inputs `runs` use, in order of first use. One that `inputs`
+    /// doesn't define, or that den can't ask for, is an error.
+    fn inputs_used(&self, runs: &Runs) -> Result<Vec<&Input>, String> {
+        let mut used: Vec<&Input> = Vec::new();
+        for (command, cwd) in runs {
+            for id in input_ids(command).into_iter().chain(input_ids(&cwd.to_string_lossy())) {
+                if used.iter().any(|input| input.id == id) {
+                    continue;
+                }
+                let input = self.file.inputs.iter().find(|input| input.id == id).ok_or_else(|| format!("no input \"{id}\" in inputs"))?;
+                if input.kind != "pickString" && input.kind != "promptString" {
+                    return Err(format!("the input \"{id}\" is a {} input, which den can't ask for", input.kind));
+                }
+                used.push(input);
+            }
+        }
+        Ok(used)
+    }
+
     /// VS Code's `${…}` variables that make sense without an editor; the rest
-    /// stay as they are.
+    /// (`${input:…}` among them, filled in later) stay as they are.
     fn resolve(&self, text: &str) -> String {
         let mut out = String::new();
         let mut rest = text;
@@ -286,6 +359,29 @@ impl Tasks {
         out.push_str(rest);
         out
     }
+}
+
+/// The ids of the `${input:id}` variables in `text`, in order.
+fn input_ids(text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("${input:") {
+        let Some(end) = rest[start..].find('}') else { break };
+        ids.push(rest[start + 8..start + end].to_string());
+        rest = &rest[start + end + 1..];
+    }
+    ids
+}
+
+/// `runs` with each `${input:id}` replaced by its answer in `values`.
+fn fill_inputs(runs: &Runs, values: &Map<String, Value>) -> Runs {
+    let fill = |text: &str| {
+        values.iter().fold(text.to_string(), |text, (id, value)| {
+            let value = value.as_str().map_or_else(|| value.to_string(), str::to_string);
+            text.replace(&format!("${{input:{id}}}"), &value)
+        })
+    };
+    runs.iter().map(|(command, cwd)| (fill(command), PathBuf::from(fill(&cwd.to_string_lossy())))).collect()
 }
 
 /// `$(beaker) test` → (`beaker` as a Lucide icon, `test`). Only the first
@@ -413,6 +509,15 @@ enum Job {
     PackageManager(String),
     /// One of its commands ran in the window on `root`.
     Command { root: String, id: String },
+    /// A prompt for a task's inputs was answered; `None` when cancelled.
+    Answered { id: String, values: Option<Map<String, Value>> },
+}
+
+/// A clicked task waiting for its inputs.
+struct Asking {
+    root: String,
+    task: String,
+    runs: Runs,
 }
 
 /// The `package_manager` setting from den's values.
@@ -452,6 +557,7 @@ impl Extension for TaskButtons {
             events::BUTTON_CLICKED => text("root").zip(text("id")).map(|(root, id)| Job::Clicked { root, id }),
             events::SETTINGS_CHANGED => Some(Job::PackageManager(package_manager_setting(&data["settings"]))),
             events::COMMAND => text("root").zip(text("id")).map(|(root, id)| Job::Command { root, id }),
+            events::PROMPT_ANSWERED => text("id").map(|id| Job::Answered { id, values: data["values"].as_object().cloned() }),
             _ => None,
         };
         if let (Some(jobs), Some(job)) = (&self.jobs, job) {
@@ -473,6 +579,9 @@ register!(TaskButtons);
 fn run(host: Host, mut package_manager: String, jobs: Receiver<Job>) {
     // By root, exactly as den named it, which is how den matches it back.
     let mut folders: BTreeMap<String, Folder> = BTreeMap::new();
+    // By prompt id, the clicks waiting for their inputs.
+    let mut asking: BTreeMap<String, Asking> = BTreeMap::new();
+    let mut prompts = 0u64;
     loop {
         match jobs.recv_timeout(POLL) {
             Ok(Job::Opened(root)) => {
@@ -500,16 +609,28 @@ fn run(host: Host, mut package_manager: String, jobs: Receiver<Job>) {
             Ok(Job::Clicked { root, id }) => {
                 let Some(tasks) = folders.get_mut(&root).and_then(|f| f.tasks.as_mut()) else { continue };
                 tasks.package_manager = package_manager.clone();
-                match tasks.runs(&id) {
-                    Ok(runs) => {
-                        for (command, cwd) in runs {
-                            host.log(format!("run {command} in {}", cwd.display()));
-                            if let Err(err) = host.run_in_terminal(&root, &command, Some(&cwd.to_string_lossy())) {
-                                host.toast(format!("Cannot run {id}: {err}"));
-                            }
+                // The command lines, and a field for each input they need.
+                let plan = tasks.runs(&id).and_then(|runs| {
+                    let fields = tasks.inputs_used(&runs)?.iter().map(|input| input.field()).collect::<Vec<_>>();
+                    Ok((runs, fields))
+                });
+                match plan {
+                    Ok((runs, fields)) if fields.is_empty() => start(&host, &root, &id, runs),
+                    Ok((runs, fields)) => {
+                        prompts += 1;
+                        let prompt = Prompt { id: format!("inputs-{prompts}"), title: id.clone(), fields, ok: "Run".into(), ..Default::default() };
+                        match host.prompt(&root, &prompt) {
+                            Ok(()) => _ = asking.insert(prompt.id, Asking { root, task: id, runs }),
+                            Err(err) => host.toast(format!("Cannot run {id}: {err}")),
                         }
                     }
                     Err(err) => host.toast(format!("Cannot run {id}: {err}")),
+                }
+            }
+            Ok(Job::Answered { id, values }) => {
+                // Not ours, or cancelled: nothing runs.
+                if let (Some(ask), Some(values)) = (asking.remove(&id), values) {
+                    start(&host, &ask.root, &ask.task, fill_inputs(&ask.runs, &values));
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -518,6 +639,16 @@ fn run(host: Host, mut package_manager: String, jobs: Receiver<Job>) {
                 }
             }
             Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// Run each of `runs` in a terminal of its own.
+fn start(host: &Host, root: &str, task: &str, runs: Runs) {
+    for (command, cwd) in runs {
+        host.log(format!("run {command} in {}", cwd.display()));
+        if let Err(err) = host.run_in_terminal(root, &command, Some(&cwd.to_string_lossy())) {
+            host.toast(format!("Cannot run {task}: {err}"));
         }
     }
 }
@@ -646,6 +777,36 @@ mod tests {
         t.package_manager = "bun".into();
         assert_eq!(t.runs("npm: dev").unwrap()[0].0, "bun run dev --port 3000");
         _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn asks_for_inputs() {
+        let t = tasks(
+            r#"{ "tasks": [
+                { "label": "build", "command": "make ${input:pedal} ${input:mode} ${input:pedal}", "options": { "cwd": "${input:dir}" } },
+                { "label": "undefined", "command": "x ${input:nope}" },
+                { "label": "cmd", "command": "x ${input:pick}" },
+                { "label": "plain", "command": "x" }
+            ], "inputs": [
+                { "id": "pedal", "type": "pickString", "description": "Which pedal?", "options": ["Wah", { "label": "Fuzz pedal", "value": "Fuzz" }], "default": "Fuzz" },
+                { "id": "mode", "type": "promptString", "default": "fast" },
+                { "id": "dir", "type": "pickString", "options": ["a", "b"], "default": "zzz" },
+                { "id": "pick", "type": "command", "command": "extension.pick" }
+            ] }"#,
+        );
+        let runs = t.runs("build").unwrap();
+        let fields: Vec<Field> = t.inputs_used(&runs).unwrap().iter().map(|i| i.field()).collect();
+        assert_eq!(fields.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["pedal", "mode", "dir"]);
+        assert_eq!((fields[0].label.as_str(), fields[0].value.as_str()), ("Which pedal?", "Fuzz"));
+        assert_eq!(fields[0].options, [SelectOption { value: "Wah".into(), label: "Wah".into() }, SelectOption { value: "Fuzz".into(), label: "Fuzz pedal".into() }]);
+        assert_eq!((fields[1].label.as_str(), fields[1].value.as_str()), ("mode", "fast"));
+        assert_eq!(fields[2].value, "a", "a default that isn't an option falls back to the first");
+        let values = serde_json::json!({ "pedal": "Wah", "mode": "two words", "dir": "b" });
+        let filled = fill_inputs(&runs, values.as_object().unwrap());
+        assert_eq!(filled, [("make Wah two words Wah".to_string(), Path::new(ROOT).join("b"))]);
+        assert!(t.inputs_used(&t.runs("undefined").unwrap()).unwrap_err().contains("no input \"nope\""));
+        assert!(t.inputs_used(&t.runs("cmd").unwrap()).unwrap_err().contains("command input"));
+        assert!(t.inputs_used(&t.runs("plain").unwrap()).unwrap().is_empty());
     }
 
     #[test]
